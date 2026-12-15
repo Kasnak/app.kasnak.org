@@ -1,0 +1,108 @@
+name: Publish Kasnak Web
+
+# Keeps https://app.kasnak.org on the version of Kasnak/Kasnak's main branch. Twice an hour it compares that version
+# with the published one (version.txt) and builds only when it changed. A build that fails, or an app that does not
+# start, is not published: the previous version stays online.
+on:
+  schedule:
+    - cron: '7,37 * * * *'
+  workflow_dispatch: # "Run workflow" publishes main right away, also without a new version
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: publish
+  cancel-in-progress: false
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    outputs:
+      build: ${{ steps.version.outputs.build }}
+    steps:
+      - uses: actions/checkout@v7
+      - id: version
+        env:
+          EVENT: ${{ github.event_name }}
+        run: |
+          wanted=$(curl -fsS https://raw.githubusercontent.com/Kasnak/Kasnak/main/apps/web/package.json | jq -er .version)
+          live=$(cut -d' ' -f1 version.txt 2>/dev/null || echo none)
+          echo "main has $wanted, published is $live"
+          if [ "$EVENT" != schedule ] || [ "$wanted" != "$live" ]; then echo build=true >> "$GITHUB_OUTPUT"; fi
+
+  build:
+    needs: check
+    if: needs.check.outputs.build == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    outputs:
+      version: ${{ steps.built.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          repository: Kasnak/Kasnak
+          ref: main
+          persist-credentials: false
+      - uses: actions/checkout@v7
+        with:
+          path: .publisher
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+      - name: Tools
+        run: |
+          npm install --global "$(jq -r .packageManager package.json)"
+          rustup toolchain install stable --profile minimal --target wasm32-unknown-unknown
+          rustup default stable
+          echo "BINDGEN=$(grep -A1 '^name = "wasm-bindgen"$' Cargo.lock | sed -n 's/^version = "\(.*\)"/\1/p')" >> "$GITHUB_ENV"
+      - uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/bin/wasm-bindgen
+            ~/.cargo/registry
+            target-web
+          key: web-${{ hashFiles('Cargo.lock') }}-${{ github.run_id }}
+          restore-keys: |
+            web-${{ hashFiles('Cargo.lock') }}-
+            web-
+      - name: wasm-bindgen
+        run: wasm-bindgen --version 2>/dev/null | grep -qwF "$BINDGEN" || cargo install wasm-bindgen-cli --version "$BINDGEN" --locked --force
+      - run: pnpm install --frozen-lockfile --filter "@kasnak/web..."
+      - name: Build
+        run: pnpm --filter @kasnak/web build
+      - name: Tests
+        run: pnpm --filter @kasnak/engine-wasm --filter @kasnak/web test
+      - name: Start it in a browser
+        run: node .publisher/smoke.mjs apps/web/dist google-chrome
+      - id: built
+        run: echo "version=$(jq -r .version apps/web/package.json) $(git rev-parse --short HEAD)" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-pages-artifact@v5
+        with:
+          path: apps/web/dist
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write # version.txt
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: https://app.kasnak.org
+    steps:
+      - uses: actions/deploy-pages@v5
+      - uses: actions/checkout@v7
+      - name: Note what is online
+        env:
+          VERSION: ${{ needs.build.outputs.version }}
+        run: |
+          echo "$VERSION" > version.txt
+          git add version.txt
+          git diff --cached --quiet && exit 0
+          git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' commit -qm "Kasnak $VERSION is online"
+          git push
