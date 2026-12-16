@@ -5,7 +5,7 @@ name: Publish Kasnak Web
 # start, is not published: the previous version stays online.
 on:
   schedule:
-    - cron: '7,37 * * * *'
+    - cron: '13,43 * * * *'
   workflow_dispatch: # "Run workflow" publishes main right away, also without a new version
   push:
     branches: [main]
